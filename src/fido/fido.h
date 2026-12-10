@@ -46,6 +46,7 @@ extern void scan_all(void);
 extern mbedtls_ecp_group_id fido_curve_to_mbedtls(int curve);
 extern int mbedtls_curve_to_fido(mbedtls_ecp_group_id id);
 extern int fido_load_key(int curve, const uint8_t *cred_id, mbedtls_ecp_keypair *key);
+extern int fido_load_seed(const uint8_t *cred_id, const char *label, uint8_t seed[32]);
 extern int load_keydev(uint8_t key[32]);
 extern int encrypt(uint8_t protocol, const uint8_t *key, const uint8_t *in, uint16_t in_len, uint8_t *out);
 extern int decrypt(uint8_t protocol, const uint8_t *key, const uint8_t *in, uint16_t in_len, uint8_t *out);
@@ -59,6 +60,8 @@ extern int ecdh(uint8_t protocol, const mbedtls_ecp_point *Q, uint8_t *sharedSec
 #define FIDO2_ALG_ES512     -36 //ECDSA-SHA512
 #define FIDO2_ALG_ECDH_ES_HKDF_256 -25 //ECDH-ES + HKDF-256
 #define FIDO2_ALG_ES256K    -47
+#define FIDO2_ALG_MLDSA44   -48 //ML-DSA-44 (FIPS 204), RFC 9964
+#define FIDO2_ALG_MLDSA65   -49 //ML-DSA-65 (FIPS 204), RFC 9964
 #define FIDO2_ALG_ESP384    -51 //ECDSA-SHA384 P384
 #define FIDO2_ALG_ESP512    -52 //ECDSA-SHA512 P521
 #define FIDO2_ALG_ED448     -53 //EDDSA Ed448
@@ -80,6 +83,9 @@ extern int ecdh(uint8_t protocol, const mbedtls_ecp_point *Q, uint8_t *sharedSec
 #define FIDO2_CURVE_BP256R1     9
 #define FIDO2_CURVE_BP384R1     10
 #define FIDO2_CURVE_BP512R1     11
+// Not curves: ML-DSA parameter sets, kept in the credential's curve field
+#define FIDO2_CURVE_MLDSA44     12
+#define FIDO2_CURVE_MLDSA65     13
 
 #define FIDO2_AUT_FLAG_UP       0x1
 #define FIDO2_AUT_FLAG_UV       0x4

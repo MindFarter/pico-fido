@@ -28,6 +28,7 @@
 #include "apdu.h"
 #include "cbor_make_credential.h"
 #include "credential.h"
+#include "fido_mldsa.h"
 #include "mbedtls/sha256.h"
 #include "random.h"
 #ifndef ENABLE_EMULATION
@@ -111,6 +112,7 @@ int cbor_get_assertion(const uint8_t *data, size_t len, bool next) {
     Credential creds[MAX_CREDENTIAL_COUNT_IN_LIST] = { 0 };
     size_t allowList_len = 0, creds_len = 0;
     uint8_t *aut_data = NULL;
+    uint8_t *pq_sig = NULL;   // ML-DSA signature (heap)
     bool asserted = false, up = false, uv = false, pinUvAuthProtocol_present = false;
     int64_t kty = 2, alg = 0, crv = 0;
     CborByteString kax = { 0 }, kay = { 0 }, salt_enc = { 0 }, salt_auth = { 0 };
@@ -763,7 +765,13 @@ int cbor_get_assertion(const uint8_t *data, size_t len, bool next) {
     mbedtls_ecp_keypair ekey;
     mbedtls_ecp_keypair_init(&ekey);
     size_t olen = 0;
-    if (selcred) {
+    const uint8_t *assert_sig = sig;
+    if (selcred && fido_curve_is_mldsa((int)selcred->curve)) {
+        pq_sig = (uint8_t *)calloc(1, FIDO_MLDSA_MAX_SIG_LEN);
+        ret = pq_sig ? fido_mldsa_sign((int)selcred->curve, key_seed, aut_data, aut_data_len + clientDataHash.len, pq_sig, &olen) : CTAP2_ERR_PROCESSING;
+        assert_sig = pq_sig;
+    }
+    else if (selcred) {
         if (selcred->privateKey.present) {
             ret = mbedtls_ecp_read_key(fido_curve_to_mbedtls((int)selcred->curve), &ekey, selcred->privateKey.data, selcred->privateKey.len);
             if (ret == 0) ret = mbedtls_ecp_keypair_calc_public(&ekey, random_fill_iterator, NULL);
@@ -849,7 +857,7 @@ int cbor_get_assertion(const uint8_t *data, size_t len, bool next) {
     CBOR_CHECK(cbor_encode_uint(&mapEncoder, 0x02));
     CBOR_CHECK(cbor_encode_byte_string(&mapEncoder, aut_data, aut_data_len));
     CBOR_CHECK(cbor_encode_uint(&mapEncoder, 0x03));
-    CBOR_CHECK(cbor_encode_byte_string(&mapEncoder, sig, olen));
+    CBOR_CHECK(cbor_encode_byte_string(&mapEncoder, assert_sig, olen));
 
     if (selcred && selcred->opts.present == true && selcred->opts.rk == ptrue) {
         CBOR_CHECK(cbor_encode_uint(&mapEncoder, 0x04));
@@ -934,6 +942,7 @@ err:
             CBOR_FREE_BYTE_STRING(allowList[m].transports[n]);
         }
     }
+    free(pq_sig);
     if (aut_data) {
         free(aut_data);
     }

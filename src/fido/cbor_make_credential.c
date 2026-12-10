@@ -28,6 +28,7 @@
 #include "random.h"
 #include "crypto_utils.h"
 #include "event.h"
+#include "fido_mldsa.h"
 
 char *rp_id = NULL, *user_name = NULL, *display_name = NULL;
 size_t rp_id_len = 0;
@@ -73,6 +74,8 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
     bool hmac_secret_mc = false, has_credprot = false, pinUvAuthProtocol_present = false, enterpriseAttestation_present = false;
     const bool *pin_complexity_policy = NULL, *uvm = NULL;
     uint8_t *aut_data = NULL;
+    uint8_t *pq_cose = NULL, *pq_sig = NULL;   // ML-DSA buffers (heap)
+    uint8_t cbor_buf[1024] = {0};
     size_t resp_size = 0;
     int curve = -1, alg = 0;
     uint8_t flags = 0;
@@ -384,6 +387,18 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
                 curve = FIDO2_CURVE_P256K1;
             }
         }
+#ifdef ENABLE_PQC
+        else if (pubKeyCredParams[i].alg == FIDO2_ALG_MLDSA44) {
+            if (curve <= 0) {
+                curve = FIDO2_CURVE_MLDSA44;
+            }
+        }
+        else if (pubKeyCredParams[i].alg == FIDO2_ALG_MLDSA65) {
+            if (curve <= 0) {
+                curve = FIDO2_CURVE_MLDSA65;
+            }
+        }
+#endif
 #ifdef MBEDTLS_EDDSA_C
         else if (pubKeyCredParams[i].alg == FIDO2_ALG_EDDSA || pubKeyCredParams[i].alg == FIDO2_ALG_ED25519) {
             if (curve <= 0) {
@@ -707,15 +722,19 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
     }
     mbedtls_ecp_keypair ekey;
     mbedtls_ecp_keypair_init(&ekey);
-    int ret = fido_load_key(curve, key_seed, &ekey);
-    if (ret != 0) {
-        mbedtls_ecp_keypair_free(&ekey);
-        CBOR_ERROR(CTAP1_ERR_OTHER);
-    }
-    const mbedtls_ecp_curve_info *cinfo = mbedtls_ecp_curve_info_from_grp_id(ekey.grp.id);
-    if (cinfo == NULL) {
-        mbedtls_ecp_keypair_free(&ekey);
-        CBOR_ERROR(CTAP1_ERR_OTHER);
+    const bool mldsa = fido_curve_is_mldsa(curve);
+    int ret = 0;
+    if (!mldsa) {
+        ret = fido_load_key(curve, key_seed, &ekey);
+        if (ret != 0) {
+            mbedtls_ecp_keypair_free(&ekey);
+            CBOR_ERROR(CTAP1_ERR_OTHER);
+        }
+        const mbedtls_ecp_curve_info *cinfo = mbedtls_ecp_curve_info_from_grp_id(ekey.grp.id);
+        if (cinfo == NULL) {
+            mbedtls_ecp_keypair_free(&ekey);
+            CBOR_ERROR(CTAP1_ERR_OTHER);
+        }
     }
     size_t olen = 0;
     uint32_t ctr = 0;
@@ -723,10 +742,21 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
         mbedtls_ecp_keypair_free(&ekey);
         CBOR_ERROR(CTAP2_ERR_PROCESSING);
     }
-    uint8_t cbor_buf[1024] = {0};
-    cbor_encoder_init(&encoder, cbor_buf, sizeof(cbor_buf), 0);
-    CBOR_CHECK(COSE_key(&ekey, alg, &encoder, &mapEncoder));
-    size_t rs = cbor_encoder_get_buffer_size(&encoder, cbor_buf);
+    size_t rs = 0;
+    if (mldsa) {
+        // ML-DSA public keys are 1312 or 1952 bytes: too big for the stack buffers here
+        pq_cose = (uint8_t *)calloc(1, FIDO_MLDSA_MAX_COSE_LEN);
+        pq_sig = (uint8_t *)calloc(1, FIDO_MLDSA_MAX_SIG_LEN);
+        if (!pq_cose || !pq_sig || fido_mldsa_cose_key(curve, key_seed, pq_cose, FIDO_MLDSA_MAX_COSE_LEN, &rs) != 0) {
+            CBOR_ERROR(CTAP2_ERR_PROCESSING);
+        }
+    }
+    else {
+        cbor_encoder_init(&encoder, cbor_buf, sizeof(cbor_buf), 0);
+        CBOR_CHECK(COSE_key(&ekey, alg, &encoder, &mapEncoder));
+        rs = cbor_encoder_get_buffer_size(&encoder, cbor_buf);
+    }
+    const uint8_t *cose_pubkey = mldsa ? pq_cose : cbor_buf;
 
     size_t aut_data_len = RP_ID_HASH_LEN + 1 + 4 + (16 + 2 + (options.rk == ptrue ? CRED_RESIDENT_LEN : cred_id_len) + rs) + ext_len;
     aut_data = (uint8_t *) calloc(1, aut_data_len + clientDataHash.len);
@@ -743,7 +773,7 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
         pa += put_uint16_be(cred_id_len, pa);
         memcpy(pa, cred_id, cred_id_len); pa += (uint16_t)cred_id_len;
     }
-    memcpy(pa, cbor_buf, rs); pa += (uint16_t)rs;
+    memcpy(pa, cose_pubkey, rs); pa += (uint16_t)rs;
     memcpy(pa, ext, ext_len); pa += (uint16_t)ext_len;
     if ((size_t)(pa - aut_data) != aut_data_len) {
         mbedtls_ecp_keypair_free(&ekey);
@@ -753,7 +783,10 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
     memcpy(pa, clientDataHash.data, clientDataHash.len);
     uint8_t hash[64] = {0}, sig[MBEDTLS_ECDSA_MAX_LEN] = {0};
     const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (ekey.grp.id == MBEDTLS_ECP_DP_SECP384R1 || ekey.grp.id == MBEDTLS_ECP_DP_BP384R1) {
+    if (mldsa) {
+        md = NULL;   // ML-DSA signs the whole message itself
+    }
+    else if (ekey.grp.id == MBEDTLS_ECP_DP_SECP384R1 || ekey.grp.id == MBEDTLS_ECP_DP_BP384R1) {
         md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA384);
     }
     else if (ekey.grp.id == MBEDTLS_ECP_DP_SECP521R1 || ekey.grp.id == MBEDTLS_ECP_DP_BP512R1) {
@@ -779,10 +812,18 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
         ret = mbedtls_ecp_read_key(MBEDTLS_ECP_DP_SECP256R1, &ekey, key, 32);
         mbedtls_platform_zeroize(key, sizeof(key));
         md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+        if (mldsa) {   // batch attestation of an ML-DSA credential is an ES256 signature
+            ret = mbedtls_md(md, aut_data, aut_data_len + clientDataHash.len, hash);
+        }
         self_attestation = false;
     }
+    const uint8_t *att_sig = sig;
     if (md != NULL) {
         ret = mbedtls_ecdsa_write_signature(&ekey, mbedtls_md_get_type(md), hash, mbedtls_md_get_size(md), sig, sizeof(sig), &olen, random_fill_iterator, NULL);
+    }
+    else if (mldsa) {   // self attestation with the new ML-DSA key
+        ret = fido_mldsa_sign(curve, key_seed, aut_data, aut_data_len + clientDataHash.len, pq_sig, &olen);
+        att_sig = pq_sig;
     }
 #ifdef MBEDTLS_EDDSA_C
     else {
@@ -822,7 +863,7 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
     CBOR_CHECK(cbor_encode_text_stringz(&mapEncoder2, "alg"));
     CBOR_CHECK(cbor_encode_negative_int(&mapEncoder2, self_attestation || is_nk ? -alg : -FIDO2_ALG_ES256));
     CBOR_CHECK(cbor_encode_text_stringz(&mapEncoder2, "sig"));
-    CBOR_CHECK(cbor_encode_byte_string(&mapEncoder2, sig, olen));
+    CBOR_CHECK(cbor_encode_byte_string(&mapEncoder2, att_sig, olen));
     if (self_attestation == false || is_nk) {
         CborEncoder arrEncoder;
         file_t *ef_cert = NULL;
@@ -853,7 +894,7 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
     resp_size = cbor_encoder_get_buffer_size(&encoder, ctap_resp->init.data + 1);
 
     if (options.rk == ptrue) {
-        if (credential_store(cred_id, cred_id_len, rp_id_hash, cbor_buf, rs) != 0) {
+        if (credential_store(cred_id, cred_id_len, rp_id_hash, cose_pubkey, rs) != 0) {
             CBOR_ERROR(CTAP2_ERR_KEY_STORE_FULL);
         }
         dev_state_update(DEV_STATE_CRED_STATE);
@@ -915,6 +956,8 @@ err:
     if (aut_data) {
         free(aut_data);
     }
+    free(pq_cose);
+    free(pq_sig);
     if (error != CborNoError) {
         if (error == CborErrorImproperValue) {
             return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;

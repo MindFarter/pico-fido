@@ -94,6 +94,12 @@ else()
     set(USB_ITF_CCID 0)
 endif()
 
+if(ENABLE_PQC)
+    # ML-DSA passkeys: responses carry keys and signatures of up to about 5.5 KB,
+    # and ML-DSA's working memory is kept small for the MCU stacks.
+    add_compile_definitions(USB_BUFFER_SIZE=8192u MLD_CONFIG_REDUCE_RAM)
+endif()
+
 set(USB_ITF_HID 1)
 include(pico-keys-sdk/picokeys_sdk_import.cmake)
 
@@ -110,6 +116,14 @@ if(DISABLE_PICO_VAULT)
     endif()
 endif()
 
+if(ESP_PLATFORM AND ENABLE_PQC)
+    # pico-keys-sdk lists the ML-KEM components only; add the ML-DSA ones it requires
+    list(APPEND EXTRA_COMPONENT_DIRS
+        pico-keys-sdk/config/esp32/components/mldsa44
+        pico-keys-sdk/config/esp32/components/mldsa65
+        pico-keys-sdk/config/esp32/components/mldsa87
+    )
+endif()
 SET_BUILD_NUMBER("${CMAKE_CURRENT_LIST_DIR}")
 
 if(NOT ESP_PLATFORM)
@@ -141,6 +155,7 @@ list(APPEND SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/cbor_large_blobs.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/management.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido/defs.c
+    ${CMAKE_CURRENT_LIST_DIR}/src/fido/fido_mldsa.c
 )
 
 if(NOT DISABLE_PICO_VAULT)

@@ -783,6 +783,12 @@ static bool credential_algorithm_matches_curve(int64_t algorithm, int64_t curve)
     if (curve == FIDO2_CURVE_ED25519) {
         return algorithm == FIDO2_ALG_EDDSA || algorithm == FIDO2_ALG_ED25519;
     }
+    if (curve == FIDO2_CURVE_MLDSA44) {
+        return algorithm == FIDO2_ALG_MLDSA44;
+    }
+    if (curve == FIDO2_CURVE_MLDSA65) {
+        return algorithm == FIDO2_ALG_MLDSA65;
+    }
     if (curve == FIDO2_CURVE_ED448) {
         return algorithm == FIDO2_ALG_ED448;
     }

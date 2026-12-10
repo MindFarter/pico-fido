@@ -222,6 +222,17 @@ CborError COSE_cached_key(const uint8_t *data, size_t data_len, CborEncoder *map
         CBOR_FREE_BYTE_STRING(y);
         return error == CborNoError ? CborErrorImproperValue : error;
     }
+    if (kty == 7) { // AKP (ML-DSA): {1: 7, 3: alg, -1: public key}
+        CBOR_CHECK(cbor_encoder_create_map(mapEncoderParent, mapEncoder, 3));
+        CBOR_CHECK(cbor_encode_int(mapEncoder, 1));
+        CBOR_CHECK(cbor_encode_int(mapEncoder, kty));
+        CBOR_CHECK(cbor_encode_int(mapEncoder, 3));
+        CBOR_CHECK(cbor_encode_int(mapEncoder, alg));
+        CBOR_CHECK(cbor_encode_int(mapEncoder, -1));
+        CBOR_CHECK(cbor_encode_byte_string(mapEncoder, x.data, x.len));
+        CBOR_CHECK(cbor_encoder_close_container(mapEncoderParent, mapEncoder));
+        goto err;
+    }
     CBOR_CHECK(cbor_encoder_create_map(mapEncoderParent, mapEncoder, y.present ? 5 : 4));
     CBOR_CHECK(cbor_encode_int(mapEncoder, 1));
     CBOR_CHECK(cbor_encode_int(mapEncoder, kty));
@@ -271,7 +282,12 @@ CborError COSE_read_key(CborValue *f, int64_t *kty, int64_t *alg, int64_t *crv, 
             CBOR_FIELD_GET_INT(*alg, 0);
         }
         else if (kkey == -1) {
-            CBOR_FIELD_GET_INT(*crv, 0);
+            if (cbor_value_is_byte_string(&_f0)) { // AKP (ML-DSA) key: -1 is the public key
+                CBOR_FIELD_GET_BYTES(*kax, 0);
+            }
+            else {
+                CBOR_FIELD_GET_INT(*crv, 0);
+            }
         }
         else if (kkey == -2) {
             CBOR_FIELD_GET_BYTES(*kax, 0);
